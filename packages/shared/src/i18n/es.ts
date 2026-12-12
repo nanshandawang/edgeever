@@ -3052,7 +3052,6 @@ export const es = {
   "pdfViewer": {
     "loading": "Cargando PDF…",
     "unavailable": "Este PDF no se puede previsualizar. Aún puedes descargarlo o abrirlo externamente.",
-    "imageDecodeWarning": "No se pudieron decodificar algunas imágenes incrustadas (el texto sigue siendo legible). Descárgalo o ábrelo externamente.",
     "previewTooLarge": "Vista previa desactivada para más de 50 MiB",
     "fullscreenLabel": "Visor de PDF: {{filename}}",
     "zoomIn": "Acercar",
@@ -3204,10 +3203,6 @@ export const es = {
     "focusMode": "Modo de enfoque",
     "enterFocusMode": "Entrar en modo de enfoque",
     "exitFocusMode": "Salir del modo de enfoque",
-    "focusWidth": "Ancho de página",
-    "focusWidthStandard": "Estándar (880px)",
-    "focusWidthWide": "Ancho (1200px)",
-    "focusWidthFull": "Ancho completo (100%)",
     "readingStyle": "Portada y navegación",
     "magazineCover": "Portada de revista",
     "chapterNavigation": "Navegación por capítulos",
@@ -3405,7 +3400,6 @@ export const es = {
     },
     "searchPlaceholder": "Buscar en la nota actual",
     "replacePlaceholder": "Reemplazar por",
-    "searchRegex": "Usar expresión regular",
     "previousSearchResult": "Resultado de búsqueda anterior",
     "nextSearchResult": "Resultado de búsqueda siguiente",
     "replaceAll": "Reemplazar todo",
@@ -3831,15 +3825,7 @@ export const es = {
     "cardForbidden": "No tienes permiso para acceder a la nota de destino",
     "cardOffline": "Sin conexión · no se puede verificar el enlace",
     "cardRetry": "Reintentar comprobación",
-    "cardRemove": "Eliminar referencia de nota",
-    "chooseSection": "Elegir sección",
-    "searchSectionPlaceholder": "Filtrar encabezados de esta nota",
-    "wholeNote": "Nota completa (inicio)",
-    "wholeNoteHint": "Abrir desde el principio",
-    "loadingHeadings": "Cargando encabezados...",
-    "noHeadings": "Esta nota aún no tiene encabezados",
-    "emptyHeadings": "No hay encabezados coincidentes",
-    "backToNotes": "Volver a las notas"
+    "cardRemove": "Eliminar referencia de nota"
   },
   "mobileNotebookPicker": {
     "title": "Cambiar de libreta",

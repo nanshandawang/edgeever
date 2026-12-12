@@ -8,16 +8,7 @@ import { EditorPaneErrorBoundary } from "@/components/EditorPaneErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { api, getCachedDesktopSession } from "@/lib/api";
 import { getPersistentDataScopeOrigin } from "@/lib/app-page-path";
-import {
-  DESKTOP_FOCUS_WIDTH_STORAGE_KEY,
-  getShortcutActionForEvent,
-  IMAGE_COMPRESSION_STORAGE_KEY,
-  readDesktopFocusWidthPreference,
-  readImageCompressionPreference,
-  readShortcutSettingsPreference,
-  writeDesktopFocusWidthPreference,
-  type DesktopFocusWidth,
-} from "@/lib/app-helpers";
+import { getShortcutActionForEvent, IMAGE_COMPRESSION_STORAGE_KEY, readImageCompressionPreference, readShortcutSettingsPreference } from "@/lib/app-helpers";
 import { noteWindowSyncCompletedDetail } from "@/lib/desktop-note-windows";
 import { createLocalDataScope, putLocalMemo } from "@/lib/local-mirror";
 import { updateMemoSummaryInLists } from "@/lib/memo-list-cache";
@@ -85,19 +76,11 @@ export const NoteWindowApp = ({ memoId }: { memoId: string }) => {
   const { noteProse } = useNoteProse({ demoMode: sessionQuery.data?.demoMode ?? false });
   const [shortcutSettings] = useState(readShortcutSettingsPreference);
   const [imageCompressionEnabled, setImageCompressionEnabled] = useState(readImageCompressionPreference);
-  const [focusWidth, setFocusWidthState] = useState(readDesktopFocusWidthPreference);
-
-  const handleFocusWidthChange = useCallback((width: DesktopFocusWidth) => {
-    setFocusWidthState(width);
-    writeDesktopFocusWidthPreference(width);
-  }, []);
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === IMAGE_COMPRESSION_STORAGE_KEY) {
         setImageCompressionEnabled(readImageCompressionPreference());
-      } else if (event.key === DESKTOP_FOCUS_WIDTH_STORAGE_KEY) {
-        setFocusWidthState(readDesktopFocusWidthPreference());
       }
     };
     window.addEventListener("storage", onStorage);
@@ -192,17 +175,9 @@ export const NoteWindowApp = ({ memoId }: { memoId: string }) => {
     bridge?.notifyNoteWindowSaved?.();
   }, [bridge, localDataScope, queryClient]);
 
-  const openInMainWindow = useCallback((targetMemoId: string, options?: { heading?: string | null }) => {
-    void bridge?.openMemoInMainWindow?.(targetMemoId, options?.heading ?? undefined);
+  const openInMainWindow = useCallback((targetMemoId: string) => {
+    void bridge?.openMemoInMainWindow?.(targetMemoId);
   }, [bridge]);
-
-  const openCompanionNoteInMainWindow = useCallback((
-    targetMemoId: string,
-    _notebookId: string,
-    options?: { search?: string; heading?: string | null },
-  ) => {
-    openInMainWindow(targetMemoId, options);
-  }, [openInMainWindow]);
 
   const handleDeleted = useCallback(async (deletedMemoId: string) => {
     await repository.deleteMemo(deletedMemoId);
@@ -245,8 +220,6 @@ export const NoteWindowApp = ({ memoId }: { memoId: string }) => {
             pluginHost={pluginHost}
             desktopFocusMode={focusMode}
             onToggleDesktopFocusMode={() => setFocusMode((value) => !value)}
-            desktopFocusWidth={focusWidth}
-            onChangeDesktopFocusWidth={handleFocusWidthChange}
             noteProse={noteProse}
             mobileDefaultEditMemoId={null}
             isTrashView={false}
@@ -265,7 +238,7 @@ export const NoteWindowApp = ({ memoId }: { memoId: string }) => {
             bodyFocusToken={tokens.body}
             onSyncRequested={async () => bridge?.notifyNoteWindowSaved?.()}
             onOpenMemo={openInMainWindow}
-            onOpenCompanionNote={openCompanionNoteInMainWindow}
+            onOpenCompanionNote={openInMainWindow}
             onOpenExecutionCenter={noop}
             onBackToList={noop}
             onSaved={handleSaved}

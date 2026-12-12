@@ -4,7 +4,7 @@ import { createFontLoadState } from "@/lib/font-load-state";
 import { loadPosterFont } from "@/lib/poster-design/fonts";
 import { AI_ASSISTANT_LAUNCHER_POSITION } from "@/lib/ai-assistant-launcher";
 import { createClientUuid } from "@/lib/client-id";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -82,29 +82,7 @@ import {
   posterPrimitiveFromObject,
   platformFor,
 } from "@/lib/poster-design/templates";
-import {
-  canRestorePosterDraft,
-  classifyPosterUpdate,
-  clearPosterDraft,
-  migratePosterDraft,
-  posterArtworkSnapshot,
-  posterDraftDiffersFromMemo,
-  posterDraftSnapshot,
-  posterMemoContent,
-  readPosterDraft,
-  renderBoundedPosterPreview,
-  savePosterMemo,
-  writePosterDraft,
-  type PosterDraft,
-} from "@/lib/poster-save";
-import { isLocalMemoId } from "@/lib/local-mirror";
-import { advanceStructuredMemoSyncBase, retainNewerStructuredMemoSyncBase } from "@/lib/structured-memo-sync";
-import { MEMO_ID_REMAPPED_EVENT, MEMO_SYNC_ACKNOWLEDGED_EVENT, notifySyncQueueChanged } from "@/lib/sync-events";
-import {
-  createEditorInstanceMemoIdentity,
-  reconcileEditorInstanceMemoIdentity,
-  remapEditorInstanceMemoIdentity,
-} from "./editor/editor-instance-identity";
+import { canRestorePosterDraft, classifyPosterUpdate, posterMemoContent, renderBoundedPosterPreview, savePosterMemo } from "@/lib/poster-save";
 import { posterImageReplacementTarget, replacePosterImage } from "@/lib/poster-image-replacement";
 import { copyImageBlobToClipboard } from "@/lib/clipboard";
 import { compressImageForUpload } from "@/lib/image-compression";
@@ -132,15 +110,10 @@ import { getNotebookMoveOptions } from "@/lib/app-helpers";
 import { parseTagsText } from "@/lib/utils";
 import { prefersChineseContent } from "@/lib/bilingual-content-locale";
 
-const artwork = posterArtworkSnapshot;
-const snapshot = posterDraftSnapshot;
-const safeLocalStorage = () => {
-  try {
-    return typeof window !== "undefined" ? window.localStorage : null;
-  } catch {
-    return null;
-  }
-};
+const artwork = (document: PosterDocument) =>
+  JSON.stringify({ ...document, previewResourceId: undefined });
+const snapshot = (title: string, document: PosterDocument) =>
+  JSON.stringify([title, artwork(document)]);
 type Props = {
   memo: MemoDetail;
   repository: EdgeEverRepository;
@@ -150,7 +123,6 @@ type Props = {
   onCompanionNotesChanged?: () => Promise<void>;
   onSaved: (memo: MemoDetail) => Promise<void>;
   onBackToList: () => void;
-  onRegisterPendingSave?: (save: (() => Promise<boolean>) | null) => void;
   onOpenCompanionNote?: (id: string, notebookId: string) => void;
   notebooks?: Notebook[];
   desktopFocusMode?: boolean;
@@ -159,29 +131,12 @@ type Props = {
   aiAssistantOpenToken?: number;
   shortcutSettings?: unknown;
 };
-export default function PosterEditorPane(props: Props) {
-  const identity = useRef(createEditorInstanceMemoIdentity(props.memo.id));
-  identity.current = reconcileEditorInstanceMemoIdentity(identity.current, props.memo.id);
-  useLayoutEffect(() => {
-    const remap = (event: Event) => {
-      identity.current = remapEditorInstanceMemoIdentity(
-        identity.current,
-        (event as CustomEvent<ReadonlyMap<string, string>>).detail,
-      );
-    };
-    window.addEventListener(MEMO_ID_REMAPPED_EVENT, remap);
-    return () => window.removeEventListener(MEMO_ID_REMAPPED_EVENT, remap);
-  }, []);
-  // A real note switch resets state; a temporary ID receiving its durable ID does not.
-  return <PosterEditorSession key={identity.current.instanceKey} {...props} />;
-}
-function PosterEditorSession({
+export default function PosterEditorPane({
   memo,
   repository,
   readOnly,
   onSaved,
   onBackToList,
-  onRegisterPendingSave,
   onOpenCompanionNote,
   notebooks = [], desktopFocusMode = false, onToggleDesktopFocusMode,
   onOpenExecutionCenter, aiAssistantOpenToken,
@@ -213,8 +168,9 @@ function PosterEditorSession({
   const [tagsText, setTagsText] = useState(memo.tags.join(", "));
   const [savedTags, setSavedTags] = useState(memo.tags.join(", "));
   const [title, setTitle] = useState(memo.title ?? "");
-  const [saved, setSaved] = useState(snapshot(memo.title ?? "", document));
-  const [remapRevision, setRemapRevision] = useState(0);
+  const [saved, setSaved] = useState(
+    initial?.previewResourceId ? snapshot(memo.title ?? "", document) : "",
+  );
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false),
     [canvasReady, setCanvasReady] = useState(false),
@@ -250,7 +206,13 @@ function PosterEditorSession({
     [exportQuality, setExportQuality] = useState(0.92);
   const [toast, setToast] = useState("");
   const [templateFontsLoading, setTemplateFontsLoading] = useState(false);
-  const [recovery, setRecovery] = useState<PosterDraft | null>(null);
+  const [recovery, setRecovery] = useState<{
+    title: string;
+    document: PosterDocument;
+    baseHash: string;
+    baseContent?: string;
+    tagsText?: string;
+  } | null>(null);
   const [, setHistoryVersion] = useState(0);
   const workbenchHost = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null),
@@ -264,19 +226,17 @@ function PosterEditorSession({
   const session = useRef<MemoEditSession | null>(null),
     currentMemo = useRef(memo);
   const previousSaveBase = useRef<MemoDetail | null>(null);
-  const remapWaitersRef = useRef<Array<(memoId: string) => void>>([]);
-  const mountedRef = useRef(true);
   const current = useRef({ title, document, tagsText });
   current.current = { title, document, tagsText };
   const selected = useRef(selectedIds);
   selected.current = selectedIds;
   const options = useRef({ zoom, snap, readOnly, busy, tool, spaceHeld });
   options.current = { zoom, snap, readOnly, busy, tool, spaceHeld };
-  const loadedArt = useRef(initial?.previewResourceId ? artwork(document) : "");
+  const loadedArt = useRef(artwork(document));
   const undo = useRef<PosterDocument[]>([]),
     redo = useRef<PosterDocument[]>([]);
   const saveLock = useRef<Promise<boolean> | null>(null),
-    saveRef = useRef<(options?: { flushSync?: boolean }) => Promise<boolean>>(async () => false);
+    saveRef = useRef<() => Promise<boolean>>(async () => false);
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
   const actions = useRef<{ commit: typeof commit; add: typeof add }>(
@@ -288,8 +248,8 @@ function PosterEditorSession({
     left: number;
     top: number;
   } | null>(null);
+  const draftKey = `edgeever:poster-draft:${memo.id}`;
   const dirty = snapshot(title, document) !== saved || tagsText !== savedTags;
-  const needsPreview = !readOnly && Boolean(initial) && !document.previewResourceId;
   const fontStatus = useSyncExternalStore(fontLoadState.subscribe, fontLoadState.getSnapshot, fontLoadState.getSnapshot);
   const editable = !readOnly && Boolean(initial) && ready && !busy;
   const selectedElements = document.elements.filter((element) =>
@@ -624,101 +584,15 @@ function PosterEditorSession({
     commit({ ...value, elements: rest });
   };
   actions.current = { commit, add };
-  const ensureEditSession = useCallback(async (targetMemo: MemoDetail) => {
-    const existing = session.current;
-    if (
-      existing &&
-      existing.memoId === targetMemo.id &&
-      existing.baseRevision === targetMemo.revision &&
-      existing.baseContentHash === targetMemo.contentHash
-    ) {
-      return existing.id;
-    }
-    if (requiresLocalEditSession(targetMemo)) {
-      const local = createLocalEditSession(targetMemo);
-      session.current = local;
-      return local.id;
-    }
-    const { editSession } = await api.createMemoEditSession(targetMemo.id);
-    session.current = editSession;
-    return editSession.id;
-  }, []);
-
-  const waitForMappedMemoId = useCallback(async () => {
-    if (!isLocalMemoId(currentMemo.current.id)) return currentMemo.current.id;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return currentMemo.current.id;
-    notifySyncQueueChanged();
-    await new Promise<string>((resolve) => {
-      const timer = window.setTimeout(() => {
-        const index = remapWaitersRef.current.indexOf(onMapped);
-        if (index >= 0) remapWaitersRef.current.splice(index, 1);
-        resolve(currentMemo.current.id);
-      }, 5000);
-      const onMapped = (nextId: string) => {
-        window.clearTimeout(timer);
-        resolve(nextId);
-      };
-      remapWaitersRef.current.push(onMapped);
-    });
-    return currentMemo.current.id;
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    const handleMemoSyncAcknowledged = (event: Event) => {
-      const receipt = (event as CustomEvent<MemoDetail>).detail;
-      if (!receipt || receipt.id !== currentMemo.current.id) return;
-      const advanced = advanceStructuredMemoSyncBase(currentMemo.current, receipt);
-      if (advanced !== currentMemo.current) {
-        currentMemo.current = advanced;
-      }
-      const parsedReceipt = parsePosterDocument(receipt.contentMarkdown);
-      if (
-        parsedReceipt?.previewResourceId &&
-        artwork(parsedReceipt) === artwork(current.current.document)
-      ) {
-        loadedArt.current = artwork(parsedReceipt);
-        if (!current.current.document.previewResourceId) {
-          setDocument((latest) =>
-            latest.previewResourceId
-              ? latest
-              : { ...latest, previewResourceId: parsedReceipt.previewResourceId },
-          );
-        }
-      }
-    };
-    const handleMemoIdRemapped = (event: Event) => {
-      const mappings = (event as CustomEvent<ReadonlyMap<string, string>>).detail;
-      if (!(mappings instanceof Map)) return;
-      const nextId = mappings.get(currentMemo.current.id);
-      if (!nextId) return;
-      migratePosterDraft(safeLocalStorage(), currentMemo.current.id, nextId);
-      currentMemo.current = { ...currentMemo.current, id: nextId };
-      if (session.current?.memoId && mappings.has(session.current.memoId)) {
-        session.current = null;
-      }
-      remapWaitersRef.current.splice(0).forEach((resolve) => resolve(nextId));
-      setRemapRevision((version) => version + 1);
-    };
-    window.addEventListener(MEMO_SYNC_ACKNOWLEDGED_EVENT, handleMemoSyncAcknowledged);
-    window.addEventListener(MEMO_ID_REMAPPED_EVENT, handleMemoIdRemapped);
-    return () => {
-      mountedRef.current = false;
-      window.removeEventListener(MEMO_SYNC_ACKNOWLEDGED_EVENT, handleMemoSyncAcknowledged);
-      window.removeEventListener(MEMO_ID_REMAPPED_EVENT, handleMemoIdRemapped);
-      remapWaitersRef.current.splice(0).forEach((resolve) => resolve(currentMemo.current.id));
-    };
-  }, []);
-
   useEffect(() => {
     if (!initial || readOnly) return;
     let cancelled = false;
-    if (requiresLocalEditSession(currentMemo.current)) {
-      session.current = createLocalEditSession(currentMemo.current);
+    if (requiresLocalEditSession(memo)) {
+      session.current = createLocalEditSession(memo);
       setReady(true);
     } else
       void api
-        .createMemoEditSession(currentMemo.current.id)
+        .createMemoEditSession(memo.id)
         .then(({ editSession }) => {
           if (!cancelled) {
             session.current = editSession;
@@ -729,13 +603,18 @@ function PosterEditorSession({
           if (!cancelled) setError(t("poster.error"));
         });
     try {
-      const stored = readPosterDraft(safeLocalStorage(), currentMemo.current.id);
-      if (stored) {
-        if (posterDraftDiffersFromMemo(stored, currentMemo.current, initial)) {
-          setRecovery(stored);
-        } else {
-          clearPosterDraft(safeLocalStorage(), currentMemo.current.id);
-        }
+      const raw = localStorage.getItem(draftKey);
+      if (raw) {
+        const stored = JSON.parse(raw);
+        const document = PosterDocumentSchema.parse(stored.document);
+        if (
+          typeof stored.title === "string" &&
+          typeof stored.baseHash === "string" &&
+          (snapshot(stored.title, document) !==
+            snapshot(memo.title ?? "", initial) ||
+            (typeof stored.tagsText === "string" && stored.tagsText !== memo.tags.join(", ")))
+        )
+          setRecovery({ ...stored, document });
       }
     } catch {
       setError(t("poster.recoveryError"));
@@ -743,27 +622,14 @@ function PosterEditorSession({
     return () => {
       cancelled = true;
     };
-  }, [readOnly]);
+  }, [memo.id, readOnly]);
 
   useEffect(() => {
     const update = classifyPosterUpdate(memo, currentMemo.current, dirty, Boolean(saveLock.current), previousSaveBase.current);
     if (update === "defer" || update === "ignore") return;
     if (update === "rebase") {
-      // Advance optimistic checks while retaining any newer local edits and
-      // absorb any newly synced preview resource so we do not re-upload it.
-      const merged = retainNewerStructuredMemoSyncBase(memo, currentMemo.current);
-      currentMemo.current = !isLocalMemoId(memo.id) ? { ...merged, id: memo.id } : merged;
-      const next = parsePosterDocument(memo.contentMarkdown);
-      if (next?.previewResourceId && artwork(next) === artwork(current.current.document)) {
-        loadedArt.current = artwork(next);
-        if (!current.current.document.previewResourceId) {
-          setDocument((latest) =>
-            latest.previewResourceId
-              ? latest
-              : { ...latest, previewResourceId: next.previewResourceId },
-          );
-        }
-      }
+      // Advance optimistic checks while retaining any newer local edits.
+      currentMemo.current = memo;
       return;
     }
     if (update === "conflict") {
@@ -779,17 +645,9 @@ function PosterEditorSession({
       snapshot(memo.title ?? "", next) ===
       snapshot(current.current.title, current.current.document)
     ) {
-      currentMemo.current = retainNewerStructuredMemoSyncBase(memo, currentMemo.current);
+      currentMemo.current = memo;
       setTagsText(memo.tags.join(", "));
       setSavedTags(memo.tags.join(", "));
-      loadedArt.current = next.previewResourceId ? artwork(next) : "";
-      if (next.previewResourceId && !current.current.document.previewResourceId) {
-        setDocument((latest) =>
-          latest.previewResourceId
-            ? latest
-            : { ...latest, previewResourceId: next.previewResourceId },
-        );
-      }
       setSaved(snapshot(memo.title ?? "", next));
       return;
     }
@@ -800,11 +658,11 @@ function PosterEditorSession({
     setDocument(next);
     setCanvasRevision((version) => version + 1);
     setTitle(memo.title ?? "");
-    setSaved(snapshot(memo.title ?? "", next));
+    setSaved(next.previewResourceId ? snapshot(memo.title ?? "", next) : "");
     undo.current = [];
     redo.current = [];
     setHistoryVersion((version) => version + 1);
-  }, [memo.id, memo.contentHash, memo.revision, saving]);
+  }, [memo.contentHash, memo.revision, saving]);
 
   useEffect(() => {
     const host = workbenchHost.current;
@@ -1083,12 +941,9 @@ function PosterEditorSession({
     };
   }, [canvasRevision, readOnly, readResource, fontLoadState]);
   useEffect(() => {
-    const handleOnline = () => {
-      if (fontLoadState.getSnapshot() === "error") setCanvasRevision((value) => value + 1);
-      setRemapRevision((value) => value + 1);
-    };
-    window.addEventListener("online", handleOnline);
-    return () => window.removeEventListener("online", handleOnline);
+    const retryFonts = () => { if (fontLoadState.getSnapshot() === "error") setCanvasRevision(value => value + 1); };
+    window.addEventListener("online", retryFonts);
+    return () => window.removeEventListener("online", retryFonts);
   }, [fontLoadState]);
   useEffect(() => {
     const instance = canvas.current;
@@ -1151,7 +1006,7 @@ function PosterEditorSession({
     return () => host.removeEventListener("wheel", wheel);
   }, []);
 
-  saveRef.current = (saveOptions?: { flushSync?: boolean }) => {
+  saveRef.current = () => {
     if (saveLock.current) return saveLock.current;
     const editing = canvas.current?.getActiveObject();
     if (
@@ -1161,83 +1016,57 @@ function PosterEditorSession({
     )
       editing.exitEditing();
     const data = { ...current.current };
-    const hasUserChanges =
-      snapshot(data.title, data.document) !== saved || data.tagsText !== savedTags;
-    const needsNewPreview =
-      artwork(data.document) !== loadedArt.current ||
-      !data.document.previewResourceId;
-    if (!hasUserChanges && !needsNewPreview)
+    if (snapshot(data.title, data.document) === saved && data.tagsText === savedTags)
       return Promise.resolve(true);
-    if (!canvasReady || readOnly || !initial)
-      return Promise.resolve(false);
-    if (!hasUserChanges && typeof navigator !== "undefined" && navigator.onLine === false)
+    if (!session.current || !canvasReady || readOnly || !initial)
       return Promise.resolve(false);
     const operation = (async () => {
-      if (needsNewPreview && isLocalMemoId(currentMemo.current.id)) {
-        const resolvedId = await waitForMappedMemoId();
-        if (isLocalMemoId(resolvedId)) {
-          if (hasUserChanges && mountedRef.current) setError(t("poster.offline"));
-          return false;
-        }
-      }
-      if (mountedRef.current) {
-        setSaving(true);
-        setError(null);
-      }
+      setSaving(true);
+      setError(null);
       try {
         const captured = snapshot(data.title, data.document);
-        const preview = needsNewPreview
-          ? await renderBoundedPosterPreview(data.document, (scale) =>
-              renderPosterBlob(data.document, readResource, "png", false, scale),
-            )
-          : undefined;
+        const preview =
+          artwork(data.document) !== loadedArt.current ||
+          !data.document.previewResourceId
+            ? await renderBoundedPosterPreview(data.document, (scale) =>
+                renderPosterBlob(data.document, readResource, "png", false, scale),
+              )
+            : undefined;
         const saveBase = currentMemo.current;
-        const editSessionId = await ensureEditSession(saveBase);
         const result = await savePosterMemo(
           repository,
           saveBase,
           data.document,
           data.title,
-          editSessionId,
+          session.current!.id,
           preview,
           parseTagsText(data.tagsText),
-          {
-            getLatestMemo: () => currentMemo.current,
-            getEditSessionId: ensureEditSession,
-          },
         );
         previousSaveBase.current = saveBase;
-        const mergedMemo = retainNewerStructuredMemoSyncBase(result.memo, currentMemo.current);
-        currentMemo.current = mergedMemo;
-        if (preview) loadedArt.current = artwork(data.document);
-        if (mountedRef.current) {
-          setSaved(captured);
-          setSavedTags(data.tagsText);
-          if (result.document.previewResourceId) {
-            setDocument((latest) => ({
-              ...latest,
-              previewResourceId: result.document.previewResourceId,
-            }));
-          }
+        currentMemo.current = result.memo;
+        loadedArt.current = artwork(data.document);
+        setSaved(captured);
+        setSavedTags(data.tagsText);
+        setDocument((latest) => ({
+          ...latest,
+          previewResourceId: result.document.previewResourceId,
+        }));
+        try {
+          if (
+            snapshot(current.current.title, current.current.document) ===
+            captured && current.current.tagsText === data.tagsText
+          )
+            localStorage.removeItem(draftKey);
+        } catch {
+          /* Saved data remains in the repository. */
         }
-        if (
-          snapshot(current.current.title, current.current.document) ===
-          captured && current.current.tagsText === data.tagsText
-        ) {
-          clearPosterDraft(safeLocalStorage(), mergedMemo.id);
-        }
-        await onSavedRef.current(mergedMemo);
-        if (preview || saveOptions?.flushSync) {
-          notifySyncQueueChanged();
-        }
+        await onSavedRef.current(result.memo);
         return true;
       } catch (caught) {
-        if (mountedRef.current) {
-          setError(caught instanceof Error ? caught.message : t("poster.error"));
-        }
+        setError(caught instanceof Error ? caught.message : t("poster.error"));
         return false;
       } finally {
-        if (mountedRef.current) setSaving(false);
+        setSaving(false);
         saveLock.current = null;
       }
     })();
@@ -1245,47 +1074,35 @@ function PosterEditorSession({
     return operation;
   };
   useEffect(() => {
-    if (!onRegisterPendingSave) return;
-    onRegisterPendingSave(() => saveRef.current({ flushSync: true }));
-    return () => onRegisterPendingSave(null);
-  }, [onRegisterPendingSave]);
-  useEffect(() => {
-    if (readOnly || !initial) return;
-    if (dirty) {
-      try {
-        writePosterDraft(safeLocalStorage(), currentMemo.current.id, {
+    if (!dirty || readOnly || !initial) return;
+    try {
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({
           title,
           document,
           tagsText,
           baseHash: currentMemo.current.contentHash,
           baseContent: posterMemoContent(currentMemo.current),
-        });
-      } catch {
-        setError(t("poster.recoveryError"));
-      }
+        }),
+      );
+    } catch {
+      setError(t("poster.recoveryError"));
     }
-    const shouldGeneratePreview =
-      needsPreview && (typeof navigator === "undefined" || navigator.onLine !== false);
-    if (!dirty && !shouldGeneratePreview) return;
     if (!ready || !canvasReady || saving || busy || recovery || error) return;
-    const delay = dirty ? 2000 : 500;
-    const timer = window.setTimeout(() => void saveRef.current(), delay);
+    const timer = window.setTimeout(() => void saveRef.current(), 2000);
     return () => window.clearTimeout(timer);
   }, [
     title,
     document,
     tagsText,
     dirty,
-    needsPreview,
-    readOnly,
-    initial,
     ready,
     canvasReady,
     saving,
     busy,
     recovery,
     error,
-    remapRevision,
   ]);
   useEffect(() => {
     if (!dirty) return;
@@ -1341,7 +1158,7 @@ function PosterEditorSession({
       const sourceId = document.sourceMemoId;
       if (!sourceId) return;
       if (!navigator.onLine) throw new Error(t("poster.offline"));
-      if (!(await saveRef.current({ flushSync: true }))) return;
+      if (!(await saveRef.current())) return;
       const { memo: source } = await repository.getMemo(sourceId);
       if (
         source.isDeleted ||
@@ -1454,13 +1271,9 @@ function PosterEditorSession({
         height = bitmap.height;
       bitmap.close();
       if (width * height > 36_000_000) throw new Error(t("poster.imageLimit"));
-      if (isLocalMemoId(currentMemo.current.id)) {
-        const resolvedId = await waitForMappedMemoId();
-        if (isLocalMemoId(resolvedId)) throw new Error(t("poster.offline"));
-      }
       const compressed = await compressImageForUpload(file);
       const { resource } = await repository.uploadMemoResource(
-        currentMemo.current.id,
+        memo.id,
         compressed.file,
       );
       const value = current.current.document,
@@ -1560,7 +1373,7 @@ function PosterEditorSession({
       const command = event.metaKey || event.ctrlKey;
       if (command && event.key.toLowerCase() === "s") {
         event.preventDefault();
-        void saveRef.current({ flushSync: true });
+        void saveRef.current();
         return;
       }
       if (input || !editable) return;
@@ -1666,7 +1479,7 @@ function PosterEditorSession({
         <div className={MEMO_EDITOR_TOP_ROW_CLASS_NAME}>
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 px-4 sm:flex-nowrap">
             <MemoEditorTopRowLeading
-              mobileBackButton={<IconTooltip label={t("poster.back")}><Button className="lg:hidden" variant="ghost" size="icon" aria-label={t("poster.back")} onClick={() => { void (async () => { if ((!dirty && !needsPreview) || await saveRef.current({ flushSync: true })) onBackToList(); })(); }}><ArrowLeft className="h-4 w-4" /></Button></IconTooltip>}
+              mobileBackButton={<IconTooltip label={t("poster.back")}><Button className="lg:hidden" variant="ghost" size="icon" aria-label={t("poster.back")} onClick={() => { void (async () => { if (!dirty || await saveRef.current()) onBackToList(); })(); }}><ArrowLeft className="h-4 w-4" /></Button></IconTooltip>}
               titleInput={<MemoTitleInput value={title} onValueChange={setTitle} readOnly={!editable} placeholder={t("poster.name")} ariaLabel={t("poster.title")} />}
             />
             <MemoEditorMetadataRow rowClassName={MEMO_EDITOR_METADATA_ROW_CLASS_NAME} contentMarkdown={memo.contentMarkdown} disabled={!editable}
@@ -1677,10 +1490,9 @@ function PosterEditorSession({
                 if (!editable || notebookUpdatePending || notebookId === currentMemo.current.notebookId) return;
                 setNotebookUpdatePending(true);
                 void (async () => {
-                  if (!(await saveRef.current({ flushSync: true }))) return;
-                  const targetMemoId = currentMemo.current.id;
-                  await repository.moveMemos({ memoIds: [targetMemoId], notebookId });
-                  const result = await repository.getMemo(targetMemoId);
+                  if (!(await saveRef.current())) return;
+                  await repository.moveMemos({ memoIds: [memo.id], notebookId });
+                  const result = await repository.getMemo(memo.id);
                   currentMemo.current = result.memo;
                   await onSaved(result.memo);
                 })().catch((caught) => setError(caught instanceof Error ? caught.message : t("poster.error"))).finally(() => { setNotebookUpdatePending(false); setMobileNotebookPickerOpen(false); });
@@ -1730,7 +1542,7 @@ function PosterEditorSession({
             <Save className="h-4 w-4" />
           ),
           () => {
-            void saveRef.current({ flushSync: true });
+            void saveRef.current();
           },
           !editable || saving,
         )}
@@ -2376,9 +2188,9 @@ function PosterEditorSession({
       <AiSidebar open={aiAssistantOpen} onOpenChange={setAiSidebarOpen} companionAvailable={companionAvailable}
         contentMarkdown={`${posterFallbackMarkdown(document)}\n\nEditable poster canvas: ${document.width} × ${document.height}. Use get_poster and update_poster to edit elements; do not replace the note Markdown.`}
         selectionMarkdown={selectedIds.length ? `Selected poster element IDs: ${selectedIds.join(", ")}. Preserve elements outside this selection unless the user explicitly asks to change the whole poster.` : undefined}
-        memoId={currentMemo.current.id} notebookId={currentMemo.current.notebookId} noteTitle={title}
-        notebookTitle={notebookOptions.find((item) => item.id === currentMemo.current.notebookId)?.name}
-        beforeCompanionApply={async () => { if (!(await saveRef.current({ flushSync: true }))) throw new Error("save failed"); await beforeCompanionApply?.(); }}
+        memoId={memo.id} notebookId={memo.notebookId} noteTitle={title}
+        notebookTitle={notebookOptions.find((item) => item.id === memo.notebookId)?.name}
+        beforeCompanionApply={async () => { if (!(await saveRef.current())) throw new Error("save failed"); await beforeCompanionApply?.(); }}
         onCompanionNotesChanged={onCompanionNotesChanged} onOpenCompanionNote={onOpenCompanionNote} />
     </AiSidebarErrorBoundary>
     </div>
